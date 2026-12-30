@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS import_batches(
 CREATE TABLE IF NOT EXISTS host_ledger(
   ip TEXT PRIMARY KEY, grp TEXT, first_date TEXT, last_check TEXT, status TEXT, last_online TEXT,
   off_streak INTEGER DEFAULT 0, off_total INTEGER DEFAULT 0, platform TEXT, hostname TEXT, os TEXT,
-  offline_reason TEXT, owner TEXT, remark TEXT);
+  offline_reason TEXT, owner TEXT, remark TEXT, offline_category TEXT);
 CREATE TABLE IF NOT EXISTS host_ips(ip TEXT NOT NULL, host_ip TEXT NOT NULL, PRIMARY KEY(ip, host_ip));
 CREATE INDEX IF NOT EXISTS ix_host_ips ON host_ips(host_ip);
 -- before_json 是导入前的自动列；同日重导时先据此退回，再重算

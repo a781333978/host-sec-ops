@@ -141,6 +141,157 @@ const preview = guard(async (kind, files, day, cloudDay) => {
   open(h('h2', {}, '导入预览'), h('p', { class: 'sub' }, '尚未写入，确认后入库。'), ...body, h('div', { class: 'acts' }, cancel(), ok));
 });
 
+// 每次进入页面都从当前环境取建议，切换环境后不复用旧数据。
+async function suggestions() {
+  const d = await api('/api/reasons');
+  for (const key of ['categories', 'reasons']) {
+    const list = h('datalist', { id: key }, d[key].map(value => h('option', { value })));
+    document.getElementById(key)?.remove();
+    document.body.append(list);
+  }
+}
+const listFor = key => key === 'offline_category' ? 'categories' :
+  ['offline_reason', 'reason', 'migration_issue'].includes(key) ? 'reasons' : null;
+
+function confirmAction(title, elements, label, fn) {
+  const error = h('p', { class: 'note' });
+  const submit = h('button', { class: 'primary', onclick: async () => {
+    submit.disabled = true;
+    try {
+      await fn();
+      dialog.close();
+    } catch (e) { error.textContent = e.message; }
+    finally { submit.disabled = false; }
+  } }, label);
+  open(h('h2', {}, title), ...elements, error, h('div', { class: 'acts' }, cancel(), submit));
+}
+
+function archiveHosts(ips, reload) {
+  const reason = h('input', { placeholder: '留空沿用各自的说明或分类', list: 'reasons' });
+  const exclude = h('input', { type: 'checkbox', checked: true });
+  confirmAction('归档下线 · ' + ips.length + ' 台', [
+    h('p', {}, '下线原因 ', reason),
+    h('label', {}, exclude, ' 同时加入排除名单（防止下次导入重新出现）')
+  ], '确认归档', async () => {
+    await api('/api/ledger/archive', { ips, reason: reason.value, add_exclude: exclude.checked });
+    closeDrawer();
+    reload();
+  });
+}
+
+const normalize = guard(async reload => {
+  const path = '/api/ledger/normalize_reasons';
+  const d = await api(path, { dry_run: true });
+  if (!d.count) return toast('没有待整理的原因');
+  const preview = h('div', { class: 'scroll' }, h('table', {},
+    h('thead', {}, h('tr', {}, ['IP', '原文', '分类', '简短说明'].map(t => h('th', {}, t)))),
+    h('tbody', {}, d.preview.map(r => h('tr', {}, [r.ip, r.before, r.offline_category, r.offline_reason].map(v => h('td', {}, v)))))));
+  confirmAction('整理冗长原因 · ' + d.count + ' 台', [nums(d.summary), preview,
+    h('p', { class: 'sub' }, '确认后先备份，发生变化的原文将追加到备注。')], '确认整理', async () => {
+    const result = await api(path, { dry_run: false, revision: d.revision });
+    toast('已整理 ' + result.count + ' 台');
+    reload();
+  });
+});
+
+function selection(view, d, reload) {
+  const bar = h('div', { class: 'row batch', hidden: true });
+  if (!['ledger', 'migration', 'cloud', 'archived'].includes(view)) return { bar, head: null, cells: [] };
+  let last = null;
+  const all = h('input', { type: 'checkbox', 'aria-label': '全选当前页', onchange: () => {
+    boxes.forEach(b => { b.checked = all.checked; });
+    last = null;
+    update();
+  } });
+  const boxes = d.rows.map((r, i) => h('input', { type: 'checkbox', 'aria-label': '选择 ' + r.ip, onclick: e => {
+    if (e.shiftKey && last !== null) {
+      for (let j = Math.min(i, last); j <= Math.max(i, last); j++) boxes[j].checked = e.target.checked;
+    }
+    last = i;
+    update();
+  } }));
+  const restore = async ips => {
+    await api('/api/ledger/restore', { ips });
+    reload();
+  };
+  function update() {
+    const ids = d.rows.filter((_, i) => boxes[i].checked).map(r => r.id);
+    all.checked = ids.length === boxes.length;
+    all.indeterminate = !!ids.length && !all.checked;
+    bar.hidden = !ids.length;
+    bar.replaceChildren(h('strong', {}, '已选 ' + ids.length + ' 台'));
+    if (view === 'archived') {
+      bar.append(h('button', { onclick: guard(() => restore(ids)) }, '恢复并移出排除名单'));
+      return;
+    }
+    const cols = d.cols.filter(c => c.edit);
+    const field = h('select', { 'aria-label': '批量编辑字段', onchange: choose },
+      cols.map(c => h('option', { value: c.k }, c.label)));
+    const editor = h('div', { class: 'row' });
+    let input;
+    function choose() {
+      const col = cols.find(c => c.k === field.value);
+      input = col.options ? h('select', {}, col.options.map(v => h('option', {}, v))) :
+        h('input', { list: listFor(col.k), placeholder: '输入新值，留空清除' });
+      editor.replaceChildren(input);
+      if (listFor(col.k) === 'reasons') {
+        editor.append(h('select', { onchange: e => { input.value = e.target.value; } },
+          h('option', { value: '' }, '套用常用原因'), Array.from($('#reasons').options, o => h('option', {}, o.value))));
+      }
+    }
+    choose();
+    bar.append(field, editor, h('button', { onclick: () => {
+      const changes = { [field.value]: input.value.trim() };
+      confirmAction('批量设置 ' + ids.length + ' 台', [h('p', {}, field.selectedOptions[0].textContent + ' → ' + (changes[field.value] || '清空'))],
+        '确认修改', async () => { await api('/api/batch_edit', { view, ids, changes }); reload(); });
+    } }, '批量设置'));
+    if (view === 'ledger') bar.append(h('button', { onclick: () => archiveHosts(ids, reload) }, '归档下线'));
+    if (view === 'cloud') bar.append(h('button', { onclick: () =>
+      confirmAction('永久删除 ' + ids.length + ' 条异常记录？', [], '确认删除', async () => {
+        await api('/api/cloud/delete', { ips: ids });
+        reload();
+      }) }, '删除记录'));
+  }
+  return { bar, head: h('th', {}, all), cells: boxes.map((box, i) => h('td', { class: 'nw' }, box,
+    view === 'archived' && h('button', { title: '同时移出排除名单', onclick: guard(() => restore([d.rows[i].ip])) }, '恢复'))) };
+}
+
+let refreshReport = null, nextFilters = null;
+function reportCard(data) {
+  const output = h('div'), period = h('input', { value: data.period, 'aria-label': '周报周期' });
+  let mode = 'table', seq = 0;
+  function paint() {
+    const table = mode === 'table';
+    const preview = h('div', { class: 'wrap report' }, h('table', {},
+      h('thead', {}, h('tr', {}, ['周期', '平台', '总数', '在线', '异常', '在线率', '原因'].map(t => h('th', {}, t)))),
+      h('tbody', {}, data.table_rows.map(row => h('tr', {}, row.map(v => h('td', {}, v)))))));
+    output.replaceChildren(segment([['table', '周报表格行'], ['text', '完整文字版']], mode, k => { mode = k; paint(); }),
+      table ? preview : h('pre', {}, data.text),
+      h('button', { class: 'primary', onclick: () => copy(table ? data.table_text : data.text) },
+        table ? '复制表格行（Tab 分隔）' : '复制完整文字版'));
+    for (const message of data.report_warnings) output.append(h('p', { class: 'note' }, message));
+    if (data.unclassified_offline) output.append(h('p', { class: 'note' }, data.unclassified_offline + ' 台离线主机未分类 ',
+      h('button', { class: 'link', onclick: () => {
+        nextFilters = { status: '离线', offline_category: '未分类' };
+        sub = 'ledger';
+        go('hosts');
+      } }, '去台账分类')));
+  }
+  refreshReport = async () => {
+    const current = ++seq;
+    output.replaceChildren('刷新中…');
+    try {
+      const result = await api('/api/home?' + qs({ day: data.day, period: period.value }));
+      if (current !== seq) return;
+      data = result;
+      paint();
+    } catch (e) { if (current === seq) output.replaceChildren(e.message); }
+  };
+  period.oninput = refreshReport;
+  paint();
+  return h('div', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, '周报'), period), output);
+}
+
 // ---------- 通用表格 ----------
 const GOOD = ['在线', '已安装', '已恢复'], BAD = ['离线', '未安装', '持续异常', '新增离线', '未纳管', '安骑士未见', '安骑士离线', '实例已关机'], WARN = ['已恢复待确认', '待确认下线'];
 const badge = v => h('span', { class: 'badge ' + (GOOD.includes(v) ? 'good' : BAD.includes(v) ? 'bad' : WARN.includes(v) ? 'warn' : '') }, v);
@@ -149,7 +300,8 @@ function editable(td, row, col, view) {
   const start = () => {
     if (td.firstElementChild) return;
     const old = row[col.k] ?? '';
-    const input = col.options ? h('select', {}, col.options.map(o => h('option', { selected: o === old }, o))) : h('textarea', { rows: 2 });
+    const input = col.options ? h('select', {}, col.options.map(o => h('option', { selected: o === old }, o))) :
+      listFor(col.k) && !old.includes('\n') ? h('input', { list: listFor(col.k) }) : h('textarea', { rows: 2 });
     if (!col.options) input.value = old;
     let done = false;
     const finish = async save => {
@@ -160,6 +312,9 @@ function editable(td, row, col, view) {
         try {
           await api('/api/edit', { view, id: row.id, field: col.k, value: v });
           row[col.k] = v;
+          td.title = v;
+          if (tab === 'weekly') refreshReport?.();
+          if (listFor(col.k)) guard(suggestions)();
           toast('已保存');
         } catch (e) { toast('未保存：' + e.message); }
       }
@@ -181,16 +336,17 @@ function editable(td, row, col, view) {
 function cell(row, c, view) {
   const v = row[c.k];
   if (c.edit) {
-    const td = h('td', { class: 'edit', tabindex: 0, 'aria-label': '编辑' + c.label }, v ?? '');
+    const td = h('td', { title: v, class: 'edit' + (c.k.startsWith('offline_') ? ' concise' + (row.status === '在线' ? ' muted' : '') : ''), tabindex: 0, 'aria-label': '编辑' + c.label }, v ?? '');
     editable(td, row, c, view);
     return td;
   }
+  if (c.k === 'excluded') return h('td', {}, v ? '是' : '否');
   if (c.k === 'ip') return h('td', { class: 'nw' }, v ? ipLink(v) : '—');
   if (['status', 'state', 'asset_status', 'finding', 'kind', 'action'].includes(c.k) && v) return h('td', {}, badge(v));
   return h('td', { class: /_seen|_date|last_online|created_at|platform|hostname/.test(c.k) ? 'nw' : null }, v ?? '');
 }
 function listing(view, opt = {}) {
-  const st = { q: '', filters: {}, page: 0 };
+  const st = { q: '', filters: opt.filters || {}, page: 0 };
   const selects = h('div', { class: 'row' }), body = h('div');
   let timer, seq = 0;
   const search = h('input', { type: 'search', placeholder: opt.hint || '搜索 IP、主机名、责任人', 'aria-label': '搜索', oninput: () => { clearTimeout(timer); timer = setTimeout(() => { st.q = search.value; st.page = 0; load(); }, 250); } });
@@ -198,16 +354,22 @@ function listing(view, opt = {}) {
     const my = ++seq;
     const d = await api('/api/view?' + qs({ view, type: opt.type, q: st.q, page: st.page, filters: JSON.stringify(st.filters) }));
     if (my !== seq) return;
+    for (const f of d.filters) {
+      const selected = st.filters[f.k];
+      if (selected && !f.options.some(([v]) => v === selected)) f.options.push([selected, 0]);
+    }
     selects.replaceChildren(...d.filters.map(f => h('select', { 'aria-label': f.label, onchange: e => { st.filters[f.k] = e.target.value; st.page = 0; load(); } },
       h('option', { value: '' }, '全部' + f.label), f.options.map(([v, n]) => h('option', { value: v, selected: st.filters[f.k] === v }, `${v}（${n}）`)))));
     const pages = Math.ceil(d.total / d.size);
     const go = n => () => { st.page += n; load(); };
-    body.replaceChildren(d.rows.length ? h('div', { class: 'wrap' }, h('table', {}, h('thead', {}, h('tr', {}, d.cols.map(c => h('th', {}, c.label)))),
-      h('tbody', {}, d.rows.map(r => h('tr', {}, d.cols.map(c => cell(r, c, view))))))) : h('div', { class: 'wrap empty' }, opt.empty || '没有符合条件的记录'),
+    if (!d.rows.length && st.page) { st.page--; return load(); }
+    const pick = selection(view, d, () => { guard(suggestions)(); load(); });
+    body.replaceChildren(pick.bar, d.rows.length ? h('div', { class: 'wrap' }, h('table', {}, h('thead', {}, h('tr', {}, pick.head, d.cols.map(c => h('th', {}, c.label)))),
+      h('tbody', {}, d.rows.map((r, i) => h('tr', {}, pick.cells[i], d.cols.map(c => cell(r, c, view))))))) : h('div', { class: 'wrap empty' }, opt.empty || '没有符合条件的记录'),
       h('div', { class: 'pager' }, `共 ${d.total} 条`, pages > 1 && h('div', { class: 'row' }, h('button', { disabled: !st.page, onclick: go(-1) }, '上一页'), `${st.page + 1} / ${pages}`, h('button', { disabled: st.page + 1 >= pages, onclick: go(1) }, '下一页'))));
   });
   load();
-  return h('div', {}, h('div', { class: 'tools' }, search, selects, h('div', { class: 'end' }, opt.actions,
+  return h('div', {}, h('div', { class: 'tools' }, search, selects, h('div', { class: 'end' }, view === 'ledger' && h('button', { onclick: () => normalize(() => { guard(suggestions)(); load(); }) }, '整理冗长原因'), opt.actions,
     h('button', { onclick: () => exportFile({ kind: 'view', view, q: st.q, filters: st.filters, type: opt.type }) }, opt.exportLabel || '导出当前筛选'))), body);
 }
 const segment = (items, cur, fn) => h('div', { class: 'seg', role: 'tablist' }, items.map(([k, label, n]) =>
@@ -235,7 +397,8 @@ const showHost = guard(async ip => {
       a.changes.length > 0 && h('details', {}, h('summary', {}, `变更记录 ${a.changes.length} 条`), defs(Object.fromEntries(a.changes.map((c, i) => [c.created_at.slice(0, 10) + ' '.repeat(i), `${c.action} ${c.field || ''} ${c.field ? (c.old_value || '空') + ' → ' + (c.new_value || '空') : ''}`])))));
   });
   if (!d.assets.length) add('CMDB', h('p', { class: 'sub' }, '查无此 IP'));
-  if (d.host) add('主机安全', defs({ 状态: badge(d.host.status), 平台: ({ '新': '亚信信舱', '旧': '安全狗', '新+旧': '亚信信舱 + 安全狗' })[d.host.platform], 主机名: d.host.hostname, 工作组: d.host.grp, 最后在线: d.host.last_online, 首次纳管: d.host.first_date, 离线周数: `连续 ${d.host.off_streak}，累计 ${d.host.off_total}`, 离线原因: d.host.offline_reason, 负责人: d.host.owner, 备注: d.host.remark }));
+  if (d.host) add('主机安全', defs({ 状态: badge(d.host.status), 平台: ({ '新': '亚信信舱', '旧': '安全狗', '新+旧': '亚信信舱 + 安全狗' })[d.host.platform], 主机名: d.host.hostname, 工作组: d.host.grp, 最后在线: d.host.last_online, 首次纳管: d.host.first_date, 离线周数: `连续 ${d.host.off_streak}，累计 ${d.host.off_total}`, 离线分类: d.host.offline_category, 离线说明: d.host.offline_reason, 负责人: d.host.owner, 备注: d.host.remark }),
+    h('button', { onclick: () => archiveHosts([d.host.ip], render) }, '归档下线'));
   if (d.cloud) add('云上安骑士', defs({ 状态: badge(d.cloud.state), 实例: d.cloud.name, 客户端: d.cloud.client_status, 服务器: d.cloud.server_status, VPC: d.cloud.vpc, 数据日期: d.cloud.check_date }));
   if (!d.host && !d.cloud) add('主机安全', h('p', { class: 'sub' }, '未纳管'));
   if (d.migration) { const m = d.migration; add('亚信信舱迁移', defs({ 状态: badge(m.state), 批次: m.batch, 计划完成: m.plan_done, 安装时间: m.install_time, 迁移问题: m.migration_issue, 处理进展: m.progress, 计划安装: m.planned_date, 通知状态: m.notify_status })); }
@@ -283,6 +446,7 @@ const kpi = (label, value, sub) => h('div', { class: 'card kpi' }, h('span', {},
 async function pageWeekly() {
   const d = await api('/api/home'), c = d.current, p = d.previous, m = d.migration, k = d.cloud;
   setEnv(d.profile);
+  await suggestions();
   const drop = h('div', { class: 'card' }, dropzone('拖入本周导出文件', '主机列表 .zip / 两张 .xlsx，以及云上安骑士导出，可一起拖入', 'weekly'));
   if (!c && !k) return [h('div', { class: 'card' }, h('h2', {}, '还没有数据'), h('p', { class: 'sub' }, '第一次使用，请先导入历史台账。'), h('button', { class: 'primary', onclick: () => go('data') }, '去初始化')), drop];
   const groups = {};
@@ -299,20 +463,24 @@ async function pageWeekly() {
       h('thead', {}, h('tr', {}, ['日期', '总纳管', '在线', '离线', '在线率', '新增离线', '恢复在线'].map(t => h('th', {}, t)))),
       h('tbody', {}, [...d.weeks].reverse().map(w => h('tr', {}, [w.check_date, w.total, w.online, w.offline, pct(w.rate), w.new_offline, w.recovered].map(t => h('td', {}, t ?? ''))))))))),
     h('div', { class: 'two' },
-      h('div', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, '周报'), h('button', { onclick: () => copy(d.text) }, '复制')), h('pre', {}, d.text)),
-      h('div', { class: 'card' }, h('h2', {}, `本周新增离线 ${d.new_offline.length} 台`), d.new_offline.length ? Object.entries(groups).map(([g, rows]) => h('div', {}, h('p', { class: 'sub' }, `${g} · ${rows.length} 台`),
-        h('table', {}, h('tbody', {}, rows.map(r => { r.id = r.ip; return h('tr', {}, h('td', { class: 'nw' }, ipLink(r.ip)), h('td', {}, [r.business, r.cmdb_owner].filter(Boolean).join(' · ') || '—'), cell(r, reason, 'ledger')); }))))) : h('p', { class: 'sub' }, '没有新增离线。')))
+      reportCard(d),
+      h('div', { class: 'card' }, h('h2', {}, `本周新增离线 ${d.new_offline.length} 台`),
+        d.new_offline.length > 0 && h('p', { class: 'sub' }, '点击最后两列可编辑离线分类和说明。'), d.new_offline.length ? Object.entries(groups).map(([g, rows]) => h('div', {}, h('p', { class: 'sub' }, `${g} · ${rows.length} 台`),
+        h('table', {}, h('tbody', {}, rows.map(r => { r.id = r.ip; return h('tr', {}, h('td', { class: 'nw' }, ipLink(r.ip)), h('td', {}, [r.business, r.cmdb_owner].filter(Boolean).join(' · ') || '—'), cell(r, { k: 'offline_category', label: '离线分类', edit: true }, 'ledger'), cell(r, reason, 'ledger')); }))))) : h('p', { class: 'sub' }, '没有新增离线。')))
   ];
 }
 let sub = 'ledger', cm = 'all';
 async function pageHosts() {
+  const filters = nextFilters;
+  nextFilters = null;
+  await suggestions();
   const act = {
     ledger: h('button', { onclick: () => exportFile({ kind: 'ledger' }) }, '导出整本台账'),
     migration: h('button', { onclick: () => exportFile({ kind: 'migration' }) }, '导出整本台账'),
     cloud: h('button', { onclick: manual }, '手工登记')
   };
-  return [segment([['ledger', '离线与纳管台账'], ['migration', '信舱迁移进度'], ['cloud', '云上异常跟踪'], ['traces', '历史离线留痕']], sub, k => { sub = k; render(); }),
-    listing(sub, { actions: act[sub], exportLabel: sub === 'migration' ? '导出催装清单' : null })];
+  return [segment([['ledger', '离线与纳管台账'], ['migration', '信舱迁移进度'], ['cloud', '云上异常跟踪'], ['archived', '已归档下线'], ['traces', '历史离线留痕']], sub, k => { sub = k; render(); }),
+    listing(sub, { filters, actions: act[sub], exportLabel: sub === 'migration' ? '导出催装清单' : null })];
 }
 function manual() {
   const t = h('textarea', { rows: 6, style: 'width:100%', placeholder: 'IP，主机名，系统，类型' }), d = h('input', { type: 'date', value: new Date(Date.now() - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 10) });
@@ -361,6 +529,11 @@ const PAGES = { weekly: ['每周五周检', pageWeekly], hosts: ['纳管与迁�
 let tab = 'weekly', turn = 0;
 function go(k) { tab = k; closeDrawer(); render(); scrollTo(0, 0); }
 async function render() {
+  if (!['weekly', 'hosts'].includes(tab)) {
+    $('#categories')?.remove();
+    $('#reasons')?.remove();
+    refreshReport = null;
+  }
   const my = ++turn;
   $('#tabs').replaceChildren(...Object.entries(PAGES).map(([k, [t]]) => h('button', { role: 'tab', 'aria-selected': String(k === tab), onclick: () => go(k) }, t)));
   let kids;

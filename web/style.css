@@ -76,3 +76,15 @@ details{margin-top:10px}summary{cursor:pointer;color:var(--sub);font-size:13px}
 .chart text{fill:var(--sub);font-size:11px}
 .tip{position:absolute;pointer-events:none;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:12px;white-space:nowrap;box-shadow:0 4px 14px #0002}
 @media(max-width:860px){.kpis{grid-template-columns:1fr 1fr}.two{grid-template-columns:1fr}main{padding:20px 16px}#env{display:none}}
+.batch{background:var(--wash);padding:12px;border-radius:10px;margin-bottom:12px}
+.batch strong{color:var(--blue)}
+input[type=checkbox]{accent-color:var(--blue);cursor:pointer}
+td.concise{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px}
+td.muted{color:var(--sub);opacity:.65}
+td.edit input{width:100%;min-width:100px}
+.two .card{min-width:0;overflow:auto}
+.report,pre{margin-bottom:14px}
+.report th,.report td{padding:8px 5px}
+.report td:last-child{min-width:150px}
+.report td:first-child{min-width:88px}
+.tools .end{flex-wrap:wrap}

@@ -112,14 +112,15 @@ def apply(con, store, loaded, batch):
 
 
 def _ledger(con, b):
+    categories = {text(r.get("IP")): none(r.get("离线分类")) for r in _body(b, "离线分类")}
     for r in _body(b, "台账"):
         ip = text(r.get("IP"))
         if not valid_ip(ip):
             continue
-        con.execute("INSERT OR REPLACE INTO host_ledger VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?)",
+        con.execute("INSERT OR REPLACE INTO host_ledger VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?)",
                     (ip, none(r.get("工作组")), iso_day(r.get("首次纳管日期")), iso_day(r.get("最近检查日期")), none(r.get("当前状态")),
                      none(r.get("最后在线时间")), to_int(r.get("连续离线周数")) or 0, to_int(r.get("累计离线周数")) or 0, _platform(r.get("平台")),
-                     none(r.get("离线原因")), none(r.get("负责人")), none(r.get("备注"))))
+                     none(r.get("离线原因")), none(r.get("负责人")), none(r.get("备注")), categories.get(ip) or none(r.get("离线分类"))))
         con.execute("INSERT OR IGNORE INTO host_ips VALUES(?,?)", (ip, ip))
     for r in _body(b, "周汇总"):
         day = iso_day(r.get("检查日期"))

@@ -60,3 +60,24 @@ class Api(unittest.TestCase):
         self.assertEqual(json.loads(self.req("GET", "/api/view?view=ledger")[1])["total"], 0)
         self.req("POST", "/api/profile", {"profile": "prod"})
         self.assertEqual(json.loads(self.req("GET", "/api/view?view=ledger")[1])["total"], 1)
+
+    def test_ledger_actions(self):
+        ip = "10.0.0.1"
+        self.app.store.con.execute("INSERT INTO host_ledger(ip,status,offline_reason) VALUES(?,'离线','关机')", (ip,))
+
+        def call(path, data=None):
+            response, b = self.req("POST" if data else "GET", "/api/" + path, data)
+            self.assertEqual(response.status, 200, b)
+            return json.loads(b)
+
+        self.assertEqual(call("home?period=custom")["period"], "custom")
+        self.assertEqual(call("reasons")["reasons"], ["关机"])
+        self.assertEqual(call("ledger/normalize_reasons", {"dry_run": True})["count"], 1)
+        call("batch_edit", dict(view="ledger", ids=[ip], changes={"offline_category": "维修"}))
+        call("ledger/archive", dict(ip=ip))
+        self.assertTrue(call("ledger/archived")["rows"][0]["excluded"])
+        call("ledger/restore", dict(ips=[ip]))
+        self.assertEqual(call("view?view=ledger")["rows"][0]["offline_category"], "维修")
+        call("anomaly", dict(lines=ip))
+        call("cloud/delete", dict(ip=ip))
+        self.assertEqual(call("view?view=cloud")["total"], 0)

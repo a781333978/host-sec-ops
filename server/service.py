@@ -96,7 +96,7 @@ class Service:
             self.pending = {}
             return {"ok": True, "backup": backup, "batch": bid}
 
-    def home(self, day=None):
+    def home(self, day=None, period=None):
         st = self.store
         weeks = st.rows("SELECT * FROM weekly_snapshots ORDER BY check_date")
         day = day or (weeks[-1]["check_date"] if weeks else None)
@@ -109,8 +109,9 @@ class Service:
         for r in off:
             o = owners.get(r["ip"]) or {}
             r["cmdb_owner"], r["business"] = o.get("app_owner"), o.get("business_name")
-        return {"day": day, "current": cur, "previous": prev, "weeks": weeks,
+        report = exporter.weekly_table(st, day, period)
+        return {**report, "day": day, "current": cur, "previous": prev, "weeks": weeks,
                 "migration": st.one("SELECT check_date,total,installed,pending,rate FROM migration_history ORDER BY check_date DESC LIMIT 1"),
                 "cloud": exporter.cloud_for(st, day) if day else st.one("SELECT * FROM cloud_snapshots ORDER BY check_date DESC LIMIT 1"),
                 "cloud_open": st.scalar("SELECT COUNT(*) FROM cloud_anomalies WHERE status=?", (cloud.OPEN,)),
-                "new_offline": off, "text": exporter.weekly_text(st, day)}
+                "new_offline": off, "text": exporter.weekly_text(st, day, report)}

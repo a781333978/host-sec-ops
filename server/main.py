@@ -19,7 +19,7 @@ if __package__ in (None, ""):
     __package__ = "server"
     import server  # noqa: F401
 
-from . import cloud, cmdb, exporter, linkage, migration, views
+from . import cloud, cmdb, exporter, ledger, linkage, migration, views
 from .common import UserError, check_day, now, valid_ip
 from .db import Store
 from .service import Service
@@ -69,7 +69,11 @@ class App:
     def get(self, path, q):
         st = self.store
         if path == "/api/home":
-            return dict(self.service.home(q.get("day")), profile=self.profile)
+            return dict(self.service.home(q.get("day"), q.get("period")), profile=self.profile)
+        if path == "/api/ledger/archived":
+            return {"rows": ledger.archived(st)}
+        if path == "/api/reasons":
+            return ledger.reasons(st)
         if path == "/api/view":
             v = q.get("view", "")
             if v not in views.VIEWS:
@@ -101,6 +105,11 @@ class App:
     # ---- POST ----
     def post(self, path, b):
         st = self.store
+        action = {"/api/ledger/archive": ledger.archive, "/api/ledger/restore": ledger.restore,
+                  "/api/ledger/normalize_reasons": ledger.normalize, "/api/cloud/delete": ledger.delete_cloud,
+                  "/api/batch_edit": views.batch_edit}.get(path)
+        if action:
+            return action(st, b)
         if path == "/api/preview":
             try:
                 files = [(os.path.basename(str(f["name"])), base64.b64decode(f["data"], validate=True)) for f in b.get("files", [])]

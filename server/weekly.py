@@ -8,7 +8,7 @@ from .xlsx_io import read_csv, read_workbook, table, zip_members
 
 NEW, OLD = "新", "旧"
 AUTO = ("grp", "first_date", "last_check", "status", "last_online", "off_streak", "off_total", "platform", "hostname", "os")
-MANUAL = ("offline_reason", "owner", "remark")
+MANUAL = ("offline_category", "offline_reason", "owner", "remark")
 
 
 def classify(heads):
@@ -212,6 +212,6 @@ def apply(con, plan):
 
 
 def new_offline_list(store, day):
-    rows = store.rows("""SELECT t.ip,t.grp,t.last_online,t.days,l.hostname,l.offline_reason,l.owner FROM offline_traces t
+    rows = store.rows("""SELECT t.ip,t.grp,t.last_online,t.days,l.hostname,l.offline_category,l.offline_reason,l.owner FROM offline_traces t
         LEFT JOIN host_ledger l ON l.ip=t.ip WHERE t.check_date=? AND t.kind IN('新增离线','首次发现')""", (day,))
     return sorted(rows, key=lambda r: (r["grp"] or "", ip_sort(r["ip"])))

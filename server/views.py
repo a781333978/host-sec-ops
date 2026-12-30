@@ -1,7 +1,7 @@
 """列表视图：列定义、筛选、行内编辑白名单。页面表格与「导出当前筛选」共用。"""
 import json
 
-from . import cloud, cmdb, linkage, migration
+from . import cloud, cmdb, ledger, linkage, migration
 from .common import UserError, ip_sort, iso_day, text
 
 C = lambda k, label, **kw: dict(k=k, label=label, **kw)
@@ -10,9 +10,12 @@ ASSET = [C("ip", "IP"), C("name", "名称"), C("finding", "结论"), C("business
          C("zone", "区域"), C("asset_type", "资产类")]
 
 VIEWS = {
-    "ledger": dict(title="离线与纳管台账", filters=[("status", "状态"), ("grp", "区域"), ("platform", "平台")], cols=[
+    "archived": dict(title="已归档下线", filters=[], cols=[
+        C("ip", "IP"), C("archived_date", "归档日期"), C("grp", "工作组"), C("status", "原状态"),
+        C("reason", "归档原因"), C("excluded", "仍在排除名单")]),
+    "ledger": dict(title="离线与纳管台账", filters=[("status", "状态"), ("grp", "区域"), ("platform", "平台"), ("offline_category", "离线分类")], cols=[
         C("ip", "IP"), C("hostname", "主机名"), C("grp", "工作组"), C("status", "状态"), C("platform", "平台"), C("last_online", "最后在线"),
-        C("off_streak", "连续离线周数"), E("offline_reason", "离线原因"), E("owner", "负责人"), E("remark", "备注")]),
+        C("off_streak", "连续离线周数"), E("offline_category", "离线分类"), E("offline_reason", "离线说明"), E("owner", "负责人"), E("remark", "备注")]),
     "migration": dict(title="信舱迁移进度", filters=[("state", "状态"), ("grp", "区域"), ("owner", "责任人")], cols=[
         C("ip", "IP"), C("hostname", "主机名"), C("grp", "工作组"), C("state", "状态"), E("business", "业务名称"), E("owner", "责任人"),
         C("plan_done", "计划完成"), E("migration_issue", "迁移问题"), E("progress", "处理进展"), E("planned_date", "计划安装日期"), E("notify_status", "通知状态")]),
@@ -36,6 +39,8 @@ VIEWS = {
 
 
 def load(store, view):
+    if view == "archived":
+        return ledger.archived(store)
     if view == "ledger":
         rows = store.rows("SELECT ip AS id,* FROM host_ledger")
         rank = {"离线": 0, "在线": 1, "下线": 2}
@@ -66,20 +71,41 @@ def query(store, view, q="", filters=None, asset_type=None):
     if q:
         skip = ("id", "raw_json")
         rows = [r for r in rows if any(q in text(v).lower() for k, v in r.items() if k not in skip) or q in text(r.get("raw_json")).lower()]
+    def facet(r, key):
+        return text(r.get(key)) or ("未分类" if key == "offline_category" else "")
+
     opts = []
     for k, label in VIEWS[view]["filters"]:
         count = {}
         for r in rows:
-            if all(text(r.get(f)) == v for f, v in filters.items() if f != k):
-                v = text(r.get(k))
+            if all(facet(r, f) == v for f, v in filters.items() if f != k):
+                v = facet(r, k)
                 if v:
                     count[v] = count.get(v, 0) + 1
         opts.append({"k": k, "label": label, "options": sorted(count.items(), key=lambda x: x[0], reverse=k == "check_date")})
-    rows = [r for r in rows if all(text(r.get(k)) == v for k, v in filters.items())]
+    rows = [r for r in rows if all(facet(r, k) == v for k, v in filters.items())]
     return rows, opts
 
 
 def edit(store, view, rid, field, value):
+    with store.tx(bump=True) as con:
+        _edit(store, con, view, rid, field, value)
+
+
+def batch_edit(store, body):
+    view, changes = body.get("view"), body.get("changes")
+    if view not in ("ledger", "cloud", "migration") or not isinstance(changes, dict) or not changes:
+        raise UserError("请指定列表和编辑字段")
+    ids = ledger.selection(body, "ids")
+    with store.tx(bump=True) as con:
+        sched = migration.schedule(store) if view == "migration" else None
+        for rid in ids:
+            for field, value in changes.items():
+                _edit(store, con, view, rid, field, value, sched)
+    return dict(ok=True, count=len(ids))
+
+
+def _edit(store, con, view, rid, field, value, sched=None):
     if view not in VIEWS and view != "asset":
         raise UserError("没有这个列表")
     value = text(value) or None
@@ -96,19 +122,17 @@ def edit(store, view, rid, field, value):
         if col.get("options") and value not in col["options"]:
             raise UserError("取值不在允许范围内")
         if view == "migration":
-            if rid not in migration.schedule(store):
+            if rid not in (sched if sched is not None else migration.schedule(store)):
                 raise UserError("迁移表里没有这台主机")
             name = {"owner": "owner_override", "business": "business_override"}.get(field, field)
-            with store.tx() as con:
-                con.execute("INSERT OR IGNORE INTO migration_progress(ip) VALUES(?)", (rid,))
-                con.execute("UPDATE migration_progress SET %s=? WHERE ip=?" % name, (value, rid))
+            con.execute("INSERT OR IGNORE INTO migration_progress(ip) VALUES(?)", (rid,))
+            con.execute("UPDATE migration_progress SET %s=? WHERE ip=?" % name, (value, rid))
             return
         sql, args = "UPDATE %s SET %s=? WHERE ip=?" % ({"ledger": "host_ledger", "cloud": "cloud_anomalies"}[view], field), (value, rid)
-    with store.tx() as con:
-        if con.execute(sql, args).rowcount != 1:
-            raise UserError("记录不存在，请刷新后重试")
-        if view == "asset" and field == "asset_status":
-            a = con.execute("SELECT * FROM cmdb_assets WHERE id=?", (rid,)).fetchone()
-            from .common import now
-            con.execute("INSERT INTO cmdb_change_log(asset_id,asset_type,name,ip,action,field,new_value,created_at) VALUES(?,?,?,?,'手工','状态',?,?)",
-                        (rid, a["asset_type"], a["name"], a["primary_ip"], value, now()))
+    if con.execute(sql, args).rowcount != 1:
+        raise UserError("记录不存在，请刷新后重试")
+    if view == "asset" and field == "asset_status":
+        a = con.execute("SELECT * FROM cmdb_assets WHERE id=?", (rid,)).fetchone()
+        from .common import now
+        con.execute("INSERT INTO cmdb_change_log(asset_id,asset_type,name,ip,action,field,new_value,created_at) VALUES(?,?,?,?,'手工','状态',?,?)",
+                    (rid, a["asset_type"], a["name"], a["primary_ip"], value, now()))

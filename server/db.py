@@ -29,8 +29,13 @@ class Store:
         self.con.row_factory = sqlite3.Row
         with open(os.path.join(os.path.dirname(__file__), "schema.sql"), encoding="utf-8") as f:
             self.con.executescript(f.read())
+        self._upgrade()
         self.con.execute("INSERT OR IGNORE INTO meta VALUES('schema_version',?)", (SCHEMA_VERSION,))
         self.con.execute("INSERT OR IGNORE INTO meta VALUES('revision','0')")
+
+    def _upgrade(self):
+        if "offline_category" not in {r[1] for r in self.con.execute("PRAGMA table_info(host_ledger)")}:
+            self.con.execute("ALTER TABLE host_ledger ADD COLUMN offline_category TEXT")
 
     def close(self):
         self.con.close()
@@ -98,5 +103,6 @@ class Store:
                 safety = self.backup("恢复前")
                 rev = int(self.meta("revision", "0"))
                 src.backup(self.con)
+            self._upgrade()
             self.set_meta("revision", str(rev + 1))
             return safety
